@@ -1,0 +1,253 @@
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import requests
+import os
+from dotenv import load_dotenv
+import json
+import logging
+
+# Load environment variables
+load_dotenv()
+
+app = Flask(__name__)
+CORS(app)  # Enable CORS for all routes
+
+# Set up logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Gemini API configuration
+GEMINI_API_KEY = "AIzaSyAzomEqkGg3qYwYhC95EcZcLjgCIFZ9mBg"
+# Updated to use the correct model name and API version
+GEMINI_API_URL = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_API_KEY}"
+
+def create_shopping_prompt(user_query):
+    """Create a structured prompt for Gemini to generate shopping recommendations"""
+    prompt = f"""
+    You are a local shopping guide AI assistant. A user is asking: "{user_query}"
+
+    Please provide helpful shopping recommendations in the following format:
+
+    **Shop Name 1**
+    Location: [Specific area/address]
+    Description: [Brief description of what they offer, specialties, price range]
+
+    **Shop Name 2**
+    Location: [Specific area/address]
+    Description: [Brief description of what they offer, specialties, price range]
+
+    [Continue for 3-5 relevant shops]
+
+    Additional Tips:
+    - [Any useful shopping tips or best times to visit]
+    - [Information about deals, discounts, or special offers]
+
+    Keep recommendations practical, specific, and helpful. Focus on local businesses when possible.
+    If the query is about a shopping itinerary, provide a day-by-day or time-based plan.
+    """
+    return prompt
+
+@app.route('/ask', methods=['POST'])
+def ask_gemini():
+    try:
+        # Get user query from request
+        data = request.get_json()
+        user_query = data.get('query', '')
+        
+        logger.info(f"Received query: {user_query}")
+        
+        if not user_query:
+            return jsonify({'error': 'No query provided'}), 400
+        
+        if not GEMINI_API_KEY:
+            return jsonify({'error': 'Gemini API key not configured'}), 500
+        
+        # Create the prompt
+        prompt = create_shopping_prompt(user_query)
+        
+        # Prepare the request payload for Gemini API
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {
+                            "text": prompt
+                        }
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.7,
+                "topK": 40,
+                "topP": 0.95,
+                "maxOutputTokens": 1024
+            },
+            "safetySettings": [
+                {
+                    "category": "HARM_CATEGORY_HARASSMENT",
+                    "threshold": "BLOCK_MEDIUM_AND_ABOVE"
+                },
+                {
+                    "category": "HARM_CATEGORY_HATE_SPEECH",
+                    "threshold": "BLOCK_MEDIUM_AND_ABOVE"
+                },
+                {
+                    "category": "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+                    "threshold": "BLOCK_MEDIUM_AND_ABOVE"
+                },
+                {
+                    "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+                    "threshold": "BLOCK_MEDIUM_AND_ABOVE"
+                }
+            ]
+        }
+        
+        # Make request to Gemini API
+        headers = {
+            'Content-Type': 'application/json'
+        }
+        
+        logger.info(f"Making request to Gemini API: {GEMINI_API_URL}")
+        
+        response = requests.post(GEMINI_API_URL, json=payload, headers=headers, timeout=30)
+        
+        logger.info(f"Gemini API response status: {response.status_code}")
+        
+        if response.status_code == 200:
+            gemini_response = response.json()
+            logger.info(f"Gemini response structure: {list(gemini_response.keys())}")
+            
+            # Extract the generated text from Gemini response
+            if 'candidates' in gemini_response and len(gemini_response['candidates']) > 0:
+                candidate = gemini_response['candidates'][0]
+                if 'content' in candidate and 'parts' in candidate['content']:
+                    generated_text = candidate['content']['parts'][0]['text']
+                    logger.info("Successfully generated response")
+                    return jsonify({
+                        'response': generated_text,
+                        'status': 'success'
+                    })
+                else:
+                    logger.error(f"Unexpected response structure: {candidate}")
+                    return jsonify({'error': 'Unexpected response structure from Gemini API'}), 500
+            else:
+                logger.error(f"No candidates in response: {gemini_response}")
+                return jsonify({'error': 'No response generated by Gemini API'}), 500
+        else:
+            error_details = response.text
+            logger.error(f"Gemini API error {response.status_code}: {error_details}")
+            
+            # Try to parse error details
+            try:
+                error_json = response.json()
+                if 'error' in error_json:
+                    error_message = error_json['error'].get('message', 'Unknown API error')
+                    error_code = error_json['error'].get('code', response.status_code)
+                    
+                    # Provide helpful error messages based on common issues
+                    if error_code == 404:
+                        error_message = "Model not found. The Gemini API model may have been updated or deprecated."
+                    elif error_code == 403:
+                        error_message = "API access forbidden. Please check your API key permissions."
+                    elif error_code == 429:
+                        error_message = "API quota exceeded. Please try again later."
+                    elif error_code == 400:
+                        error_message = "Invalid request. Please check the query format."
+                    
+                    return jsonify({
+                        'error': f'Gemini API error ({error_code}): {error_message}',
+                        'details': error_details
+                    }), 500
+            except:
+                pass
+            
+            return jsonify({
+                'error': f'Gemini API error: {response.status_code}',
+                'details': error_details
+            }), 500
+            
+    except requests.exceptions.Timeout:
+        logger.error("Request to Gemini API timed out")
+        return jsonify({'error': 'Request timed out. Please try again.'}), 500
+    except requests.exceptions.ConnectionError:
+        logger.error("Connection error to Gemini API")
+        return jsonify({'error': 'Connection error. Please check your internet connection.'}), 500
+    except Exception as e:
+        logger.error(f"Unexpected error: {str(e)}")
+        return jsonify({'error': f'Server error: {str(e)}'}), 500
+
+# Add a new endpoint to test different models
+@app.route('/test-models', methods=['GET'])
+def test_models():
+    """Test endpoint to check available models"""
+    try:
+        # Test with different model names
+        models_to_test = [
+            'gemini-1.5-flash',
+            'gemini-1.5-pro',
+            'gemini-pro',
+            'gemini-1.0-pro'
+        ]
+        
+        results = {}
+        
+        for model in models_to_test:
+            test_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+            test_payload = {
+                "contents": [{"parts": [{"text": "Hello"}]}]
+            }
+            
+            try:
+                response = requests.post(test_url, json=test_payload, timeout=10)
+                results[model] = {
+                    'status_code': response.status_code,
+                    'available': response.status_code == 200
+                }
+            except Exception as e:
+                results[model] = {
+                    'status_code': 'error',
+                    'available': False,
+                    'error': str(e)
+                }
+        
+        return jsonify({
+            'model_test_results': results,
+            'current_model': 'gemini-1.5-flash'
+        })
+        
+    except Exception as e:
+        return jsonify({'error': f'Model test error: {str(e)}'}), 500
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Health check endpoint"""
+    return jsonify({
+        'status': 'healthy',
+        'service': 'Local Shopping Guide API',
+        'version': '1.0.0'
+    })
+
+@app.route('/', methods=['GET'])
+def home():
+    """Home endpoint with API information"""
+    return jsonify({
+        'message': 'Local Shopping Guide API',
+        'endpoints': {
+            '/ask': 'POST - Send shopping queries',
+            '/health': 'GET - Health check'
+        },
+        'example_query': {
+            'url': '/ask',
+            'method': 'POST',
+            'body': {
+                'query': 'Best shopping malls in Delhi'
+            }
+        }
+    })
+
+if __name__ == '__main__':
+    print("Starting Local Shopping Guide API...")
+    print(f"Gemini API Key configured: {'Yes' if GEMINI_API_KEY else 'No'}")
+    print(f"Using Gemini model: gemini-1.5-flash")
+    print("Visit /test-models to check model availability")
+    app.run(debug=True, host='0.0.0.0', port=5000)
